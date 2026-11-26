@@ -1,9 +1,9 @@
-﻿using ARSoft.Tools.Net;
-using ARSoft.Tools.Net.Dns;
-using System.Net;
+﻿using System.Net;
 
 namespace ADWSProxy.DNS
 {
+    // Spoofing resolver: answers every A lookup with the proxy's own IP and every relevant SRV lookup with
+    // the proxy's IP and the matching port, so AD clients are steered at the proxy.
     internal class Resolver
     {
         private static readonly log4net.ILog logger = LogHelper.GetLogger(typeof(Resolver));
@@ -14,63 +14,50 @@ namespace ADWSProxy.DNS
             GcPort = gcPort;
             Hostname = Dns.GetHostName();
             LocalIP = localIP ?? GetLocalIPAddress();
-            logger.Info($"ARSoft Resolver Initialized. Host: {Hostname}, IP: {LocalIP}");
+            // The SRV target is the proxy IP written as a DNS name; the client then A-resolves it, which this
+            // resolver again answers with the proxy IP.
+            LocalIPLabels = LocalIP.ToString().Split('.');
+            logger.Info($"Resolver initialized. Host: {Hostname}, IP: {LocalIP}");
         }
 
         private ushort LdapPort { get; }
         private ushort GcPort { get; }
         private string Hostname { get; }
         private IPAddress LocalIP { get; }
+        private string[] LocalIPLabels { get; }
 
-        public Task OnQueryReceived(object sender, QueryReceivedEventArgs e)
+        public List<DnsResourceRecord> Resolve(IReadOnlyList<DnsQuestion> questions)
         {
-            if (e.Query is not DnsMessage query) return Task.CompletedTask;
-
-            // Create a response based on the query
-            DnsMessage response = query.CreateResponseInstance();
-            response.ReturnCode = ReturnCode.NoError;
-            response.IsAuthoritiveAnswer = true;
-
-            foreach (var question in query.Questions)
+            var answers = new List<DnsResourceRecord>();
+            foreach (var question in questions)
             {
-                string name = question.Name.ToString().ToLowerInvariant().TrimEnd('.');
-                logger.Debug($"Processing {question.RecordType} query for: {name}");
+                string name = question.Name;
+                logger.Debug($"Processing type {question.Type} query for: {name}");
 
-                switch (question.RecordType)
+                switch (question.Type)
                 {
-                    case RecordType.A:
-                        // Redirect all A-record lookups to the Proxy's IP
-                        response.AnswerRecords.Add(new ARecord(question.Name, 3600, LocalIP));
+                    case (ushort)DnsRecordType.A:
+                        // Redirect all A-record lookups to the proxy's IP.
+                        answers.Add(new DnsResourceRecord(question.Labels, (ushort)DnsRecordType.A,
+                            DnsCodec.InternetClass, 3600, DnsCodec.ARecordData(LocalIP)));
+                        logger.Debug($"Spoofed A: {name} -> {LocalIP}");
                         break;
 
-                    case RecordType.Srv:
+                    case (ushort)DnsRecordType.Srv:
                         ushort targetPort = DetermineSrvPort(name);
-
-                        // Target must be a DomainName object in ARSoft
-                        //DomainName targetHost = DomainName.Parse(Hostname);
-                        DomainName target = DomainName.Parse(LocalIP.ToString());
-
-                        response.AnswerRecords.Add(new SrvRecord(
-                            question.Name,
-                            3600,    // TTL
-                            0,       // Priority
-                            100,     // Weight
-                            targetPort,
-                            target));
-
-                        logger.Info($"Spoofed SRV: {name} -> {target}:{targetPort}");
-
+                        answers.Add(new DnsResourceRecord(question.Labels, (ushort)DnsRecordType.Srv,
+                            DnsCodec.InternetClass, 3600,
+                            DnsCodec.SrvRecordData(0, 100, targetPort, LocalIPLabels)));
+                        logger.Info($"Spoofed SRV: {name} -> {LocalIP}:{targetPort}");
                         break;
 
                     default:
-                        // For other types, we return an empty success or let it time out
-                        logger.Debug($"Ignoring unsupported record type: {question.RecordType}");
+                        // Other record types get no answer (empty NoError response).
+                        logger.Debug($"Ignoring unsupported record type: {question.Type}");
                         break;
                 }
             }
-
-            e.Response = response;
-            return Task.CompletedTask;
+            return answers;
         }
 
         private ushort DetermineSrvPort(string queryName)

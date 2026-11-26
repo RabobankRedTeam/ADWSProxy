@@ -1,6 +1,5 @@
 ﻿using ADWSProxy.DNS;
 using ADWSProxy.LDAP;
-using ARSoft.Tools.Net.Dns;
 using log4net;
 using Microsoft.Extensions.Configuration;
 using System.Net;
@@ -198,8 +197,7 @@ namespace ADWSProxy
             {
                 IPAddress? h = string.IsNullOrWhiteSpace(hostIp) ? null : IPAddress.Parse(hostIp);
                 var resolver = new Resolver(ldapPort, gcPort, h);
-                DnsServer server = new(10, 10);
-                server.QueryReceived += resolver.OnQueryReceived;
+                DnsServer server = new(resolver.Resolve);
                 server.Start();
                 logger.Info("DNS Server is live on UDP and TCP port 53");
                 return true;
