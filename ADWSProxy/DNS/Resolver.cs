@@ -1,95 +1,82 @@
-﻿using DNS.Client.RequestResolver;
-using DNS.Protocol;
-using DNS.Protocol.ResourceRecords;
-using System;
-using System.Net;
-using System.Net.Sockets;
-using System.Threading;
-using System.Threading.Tasks;
+﻿using System.Net;
 
 namespace ADWSProxy.DNS
 {
-    internal class Resolver : IRequestResolver
+    // Spoofing resolver: answers every A lookup with the proxy's own IP and every relevant SRV lookup with
+    // the proxy's IP and the matching port, so AD clients are steered at the proxy.
+    internal class Resolver
     {
-        private static readonly log4net.ILog logger = log4net.LogManager.GetLogger(System.Reflection.MethodBase.GetCurrentMethod().DeclaringType);
+        private static readonly log4net.ILog logger = LogHelper.GetLogger(typeof(Resolver));
 
-        public Resolver(ushort ldapPort, ushort gcport)
+        public Resolver(ushort ldapPort, ushort gcPort, IPAddress? localIP = null)
         {
-            logger.Info($"Constructing new {GetType().FullName}");
-
             LdapPort = ldapPort;
-            Gcport = gcport;
+            GcPort = gcPort;
             Hostname = Dns.GetHostName();
-            IPAddress = GetLocalIPAddress();
-
-            logger.Debug($"DNS Hostname: {Hostname}");
-            logger.Debug($"Local IP address: {IPAddress}");
+            LocalIP = localIP ?? GetLocalIPAddress();
+            // The SRV target is the proxy IP written as a DNS name; the client then A-resolves it, which this
+            // resolver again answers with the proxy IP.
+            LocalIPLabels = LocalIP.ToString().Split('.');
+            logger.Info($"Resolver initialized. Host: {Hostname}, IP: {LocalIP}");
         }
 
-        private ushort Gcport { get; }
-        private string Hostname { get; set; }
-        private IPAddress IPAddress { get; set; }
         private ushort LdapPort { get; }
+        private ushort GcPort { get; }
+        private string Hostname { get; }
+        private IPAddress LocalIP { get; }
+        private string[] LocalIPLabels { get; }
 
-        public Task<IResponse> Resolve(IRequest request, CancellationToken cancellationToken = default)
+        public List<DnsResourceRecord> Resolve(IReadOnlyList<DnsQuestion> questions)
         {
-            logger.Info("Resolving new DNS request");
-
-            IResponse response = Response.FromRequest(request);
-
-            foreach (Question question in response.Questions)
+            var answers = new List<DnsResourceRecord>();
+            foreach (var question in questions)
             {
-                logger.Debug($"DNS request = {question.Name}");
+                string name = question.Name;
+                logger.Debug($"Processing type {question.Type} query for: {name}");
 
                 switch (question.Type)
                 {
-                    case RecordType.A:
-                        IResourceRecord recordA = new IPAddressResourceRecord(question.Name, IPAddress);
-                        response.AnswerRecords.Add(recordA);
+                    case (ushort)DnsRecordType.A:
+                        // Redirect all A-record lookups to the proxy's IP.
+                        answers.Add(new DnsResourceRecord(question.Labels, (ushort)DnsRecordType.A,
+                            DnsCodec.InternetClass, 3600, DnsCodec.ARecordData(LocalIP)));
+                        logger.Debug($"Spoofed A: {name} -> {LocalIP}");
                         break;
 
-                    //case RecordType.AAAA:
-                    //    IResourceRecord recordAAAA = new IPAddressResourceRecord(question.Name, IPAddress.Parse("::1"));
-                    //    response.AnswerRecords.Add(recordAAAA);
-                    //    break;
-
-                    case RecordType.SRV:
-                        ushort port = 1;
-                        if (question.Name.ToString().StartsWith("_ldap._tcp.pdc._msdcs.", StringComparison.OrdinalIgnoreCase))
-                        {
-                            port = LdapPort;
-                        }
-                        else if (question.Name.ToString().StartsWith("_ldap._tcp.gc._msdcs.", StringComparison.OrdinalIgnoreCase))
-                        {
-                            port = Gcport;
-                        }
-                        IResourceRecord recordSRV = new ServiceResourceRecord(question.Name, 0, 100, port, new Domain(Hostname));
-                        response.AnswerRecords.Add(recordSRV);
+                    case (ushort)DnsRecordType.Srv:
+                        ushort targetPort = DetermineSrvPort(name);
+                        answers.Add(new DnsResourceRecord(question.Labels, (ushort)DnsRecordType.Srv,
+                            DnsCodec.InternetClass, 3600,
+                            DnsCodec.SrvRecordData(0, 100, targetPort, LocalIPLabels)));
+                        logger.Info($"Spoofed SRV: {name} -> {LocalIP}:{targetPort}");
                         break;
 
                     default:
-                        throw new NotImplementedException($"RequestType: {question.Type} has not been implemented");
+                        // Other record types get no answer (empty NoError response).
+                        logger.Debug($"Ignoring unsupported record type: {question.Type}");
+                        break;
                 }
             }
+            return answers;
+        }
 
-            logger.Debug($"DNS response = {response}");
-            return Task.FromResult(response);
+        private ushort DetermineSrvPort(string queryName)
+        {
+            if (queryName.Contains("_ldap._tcp")) return LdapPort;
+            if (queryName.Contains("_gc._tcp")) return GcPort;
+            if (queryName.Contains("_identity._tcp") || queryName.Contains("_adws._tcp"))
+            {
+                return 9389;
+            }
+
+            return 1;
         }
 
         private static IPAddress GetLocalIPAddress()
         {
-            var host = Dns.GetHostEntry(Dns.GetHostName());
-            foreach (var ip in host.AddressList)
-            {
-                if (ip.AddressFamily == AddressFamily.InterNetwork)
-                {
-                    return ip;
-                }
-            }
-
-            const string errorString = "No network adapters with an IPv4 address in the system!";
-            logger.Error(errorString);
-            throw new Exception(errorString);
+            return Dns.GetHostEntry(Dns.GetHostName()).AddressList
+                .FirstOrDefault(ip => ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                ?? throw new Exception("No IPv4 address found!");
         }
     }
 }
